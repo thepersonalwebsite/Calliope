@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Founder Terminal.
+"""Calliope, the Pensieve Technologies awareness terminal.
 
-One run: read Telegram commands, pull every source, drop what was already
+Only news that touches Pensieve gets through. One run: read Telegram commands, pull every source, drop what was already
 seen, let an LLM score what is left, push urgent items now, batch the rest
 into briefs at set hours. GitHub Actions runs this every few minutes.
 """
@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
-from sources import EDGAR_FORMS, HN_MIN_POINTS, NEWS_QUERIES, RSS_FEEDS
+from sources import EDGAR_COMPANIES, EDGAR_FORMS, NEWS_QUERIES, RSS_FEEDS
 
 
 def env(name, default=""):
@@ -43,8 +43,9 @@ def _clean_token(t):
 
 
 BOT_TOKEN = _clean_token(env("TELEGRAM_BOT_TOKEN"))
-URGENT_SCORE = int(env("URGENT_SCORE", "8"))
-BRIEF_SCORE = int(env("BRIEF_SCORE", "5"))
+BOT_USERNAME = env("BOT_USERNAME")  # filled from getMe at startup
+URGENT_SCORE = int(env("URGENT_SCORE", "9"))
+BRIEF_SCORE = int(env("BRIEF_SCORE", "7"))
 def _minutes(v):
     """'00:30' or '6' -> minutes after midnight, local time."""
     h, _, m = str(v).partition(":")
@@ -54,25 +55,34 @@ def _minutes(v):
 QUIET_START = _minutes(env("QUIET_START", "00:30"))   # no pushes or briefs from here...
 QUIET_END = _minutes(env("QUIET_END", "06:00"))       # ...until here
 
-MAX_URGENT_PER_HOUR = int(env("MAX_URGENT_PER_HOUR", "4"))
+MAX_URGENT_PER_HOUR = int(env("MAX_URGENT_PER_HOUR", "2"))
 TRIAGE_BATCH = int(env("TRIAGE_BATCH", "25"))
 TRIAGE_MAX_WAIT_MIN = int(env("TRIAGE_MAX_WAIT_MIN", "15"))
 DAILY_TOKEN_BUDGET = int(env("DAILY_TOKEN_BUDGET", "180000"))
 MAX_ITEM_AGE_H = int(env("MAX_ITEM_AGE_H", "36"))
-BRIEF_MAX_ITEMS = int(env("BRIEF_MAX_ITEMS", "12"))
-DEFAULT_BRIEF_HOURS = [8, 10, 12, 14, 16, 18, 20, 22]
-UA = "Mozilla/5.0 (FounderTerminal/1.0; +https://github.com/%s)" % env("GITHUB_REPOSITORY", "founder-terminal")
+BRIEF_MAX_ITEMS = int(env("BRIEF_MAX_ITEMS", "5"))
+DEFAULT_BRIEF_HOURS = [9]  # one short brief a day, skipped when empty
+UA = "Mozilla/5.0 (Calliope/2.0; +https://github.com/%s)" % env("GITHUB_REPOSITORY", "calliope")
 
 DEFAULT_PROFILE = (
-    "A startup founder building a data company. Wants full awareness of the tech "
-    "industry: startups, venture funding, IPOs, M&A, big tech, AI, and policy that "
-    "affects tech and data companies."
+    "Founder of Pensieve Technologies (formerly Sieve), \"the public data company\", "
+    "founded August 2026. Pensieve measures real traffic at billboards with roadside "
+    "sensors, starting in Athens, Georgia, and sells measured counts to billboard "
+    "operators, especially independents. Billboards are the entry point; the goal is "
+    "to own unique physical-world data. Cares about: the out-of-home industry (Lamar, "
+    "Outfront, Clear Channel, independents, OAAA), audience measurement (Geopath, the "
+    "Ipsos rebuild, Motionworks, StreetMetrics, CUENDE, Placer.ai), traffic and "
+    "mobility data vendors (INRIX, Arity, StreetLight, TomTom, HERE, Altitude, "
+    "Replica), plate-reader and location-privacy law (Flock, FTC data broker orders, "
+    "state ALPR laws), physical-world data deals and funding, and Georgia roads and "
+    "permits. Does NOT care about general tech, AI labs, gadgets or markets."
 )
 
 STOP = set("the a an and or of to in on for with by at from as is are was be its it this that "
            "new says said after over into about how why what will can has have just more".split())
 
 NOW = time.time()
+SCOPE = "pensieve-1"  # bump to reset learned preferences when the terminal's focus changes
 
 
 def log(*a):
@@ -82,6 +92,7 @@ def log(*a):
 # ---------------------------------------------------------------- state
 
 def _fernet():
+    # The "founder-terminal:" salt is kept from the old name so saved state still opens.
     key = hashlib.sha256(("founder-terminal:" + BOT_TOKEN).encode()).digest()
     return Fernet(base64.urlsafe_b64encode(key))
 
@@ -236,32 +247,21 @@ def fetch_gnews(query):
     return items
 
 
-def fetch_hn():
-    r = http_get("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50").json()
-    out = []
-    for h in r.get("hits", []):
-        if (h.get("points") or 0) < HN_MIN_POINTS:
-            continue
-        hn_link = f"https://news.ycombinator.com/item?id={h['objectID']}"
-        out.append({"title": clean(h.get("title")), "url": h.get("url") or hn_link,
-                    "source": f"Hacker News ({h.get('points')} pts)",
-                    "summary": clean(h.get("story_text"), 400),
-                    "published": h.get("created_at_i") or NOW})
-    return out
-
-
-def fetch_edgar(form, label):
+def fetch_edgar(cik, company):
+    """Recent filings for one watched public company (Lamar, Outfront, ...)."""
     ua = env("SEC_USER_AGENT", UA)
-    url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type="
-           f"{urllib.parse.quote(form)}&company=&dateb=&owner=include&start=0&count=40&output=atom")
+    url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK="
+           f"{urllib.parse.quote(cik)}&type=&dateb=&owner=include&count=20&output=atom")
     out = []
     for e in fetch_feed("SEC EDGAR", url, headers={"User-Agent": ua}):
-        t = e["title"]
-        # "S-1 - Acme Data Inc (0001234567) (Filer)"; skip amendments like S-1/A
-        if not t.startswith(form + " - "):
+        # "8-K - Current report"; skip amendments like 8-K/A and forms we do not track
+        form = e["title"].split(" - ", 1)[0].strip()
+        if form not in EDGAR_FORMS:
             continue
-        company = re.sub(r"\s*\(\d+\)\s*\((Filer|Subject)\)\s*$", "", t[len(form) + 3:]).strip()
-        e["title"] = f"{company} {label}"
+        items = re.findall(r"Item \d+\.\d+: ([^<]+?)(?=Item \d|$)", e["summary"])
+        items = [i.strip() for i in items if not i.startswith("Financial Statements and Exhibits")]
+        e["title"] = f"{company} {EDGAR_FORMS[form]}" + (f": {'; '.join(items)[:140]}" if items else "")
+        e["source"] = "SEC EDGAR"
         e["summary"] = e["summary"][:300]
         out.append(e)
     return out
@@ -271,8 +271,7 @@ def fetch_all(state):
     jobs = [(f"rss:{n}", fetch_feed, (n, u)) for n, u in RSS_FEEDS]
     queries = list(NEWS_QUERIES) + [f'"{w}"' for w in all_watch(state)]
     jobs += [(f"gnews:{i}", fetch_gnews, (q,)) for i, q in enumerate(queries)]
-    jobs += [("hn", fetch_hn, ())]
-    jobs += [(f"edgar:{f}", fetch_edgar, (f, l)) for f, l in EDGAR_FORMS.items()]
+    jobs += [(f"edgar:{n}", fetch_edgar, (c, n)) for c, n in EDGAR_COMPANIES]
     items, health = [], state.setdefault("health", {})
     with cf.ThreadPoolExecutor(max_workers=16) as ex:
         futs = {ex.submit(fn, *args): key for key, fn, args in jobs}
@@ -389,7 +388,10 @@ def llm(state, system, user):
 
 
 def reader_context(state):
-    parts = [f"Reader profile: {state.get('profile') or env('PROFILE', DEFAULT_PROFILE)}"]
+    parts = [f"Reader profile: {DEFAULT_PROFILE}"]
+    extra = state.get("profile") or env("PROFILE")
+    if extra:
+        parts.append(f"More from the reader about themselves: {extra}")
     watch = all_watch(state)
     if watch:
         parts.append("Reader's watchlist (anything touching these matters a lot): " + ", ".join(watch))
@@ -404,20 +406,20 @@ def reader_context(state):
     return "\n\n".join(parts)
 
 
-TRIAGE_RULES = """You are the filter for a founder's news terminal. Score each numbered headline 0-10 for how much this reader needs to know it.
-10 = must know within the hour: notable tech IPO filing or pricing, mega funding round, major acquisition, major AI or platform launch, big regulatory action on tech, anything directly hitting the reader's market or watchlist.
-8-9 = important today.
-5-7 = worth one line in a brief.
-0-4 = noise: opinion, reviews, gadget news, deals and sales, how-tos, listicles, minor updates, stock moves without news, tiny or shell-company filings.
+TRIAGE_RULES = """You are the filter for Calliope, the news assistant of Pensieve Technologies. Pensieve measures real traffic at billboards with roadside sensors, starting in Athens, Georgia. The founders only want to be bothered by news that really matters to Pensieve. Be strict: most headlines score 0, and most days only a few stories score 7 or more.
+10 = must know within the hour: Pensieve itself in the news; a deal, acquisition, funding round or launch by a direct rival in billboard or traffic measurement (Geopath, Ipsos OOH, Motionworks, StreetMetrics, CUENDE, Placer.ai and similar); a major Lamar, Outfront or Clear Channel move on measurement, data or sensors; a new law, ban, ruling or FTC action on plate readers, roadside cameras or location data in the US; anything about the reader's watchlist.
+9 = important today and directly about Pensieve's market.
+7-8 = clearly relevant: OOH industry deals and earnings, traffic or mobility data vendor deals (INRIX, Arity, StreetLight, TomTom, HERE, Altitude, Replica), physical-world data funding, Georgia DOT or billboard permit changes, Athens GA billboard news.
+0-6 = give it 0: anything only loosely related, general tech, AI, gadgets, consumer apps, crypto, stock moves without news, opinion, how-tos, ad campaigns that only happen to use billboards, digital signage for stores, smart city fluff, foreign news with no US impact.
 When several headlines are the same story, score only the most informative one and give the others 0.
 Give 0 to stories already sent (listed below).
-Return json: {"keep": [[index, score], ...]} with only items scoring 5 or more."""
+Return json: {"keep": [[index, score], ...]} with only items scoring 7 or more."""
 
-WRITE_RULES = """Write news terminal entries. For each item return:
-"h": headline, at most 80 characters, plain and specific, no hype.
+WRITE_RULES = """Write entries for Calliope, the Pensieve Technologies news terminal. For each item return:
+"h": headline, at most 70 characters, plain and specific, no hype.
 "what": one sentence on what happened, using only facts in the item.
-"why": one sentence on what it means for this reader specifically. Concrete, not generic.
-"more": 2 to 4 sentences of extra context: key numbers and details from the item, plus widely known background.
+"why": what it means for Pensieve, at most 15 words. Concrete, not generic. Leave it empty if the headline says it all.
+"more": 2 to 3 sentences of extra context with key numbers and details from the item. Only shown if someone asks.
 Never invent numbers, names or facts. Use simple words. Avoid dashes and semicolons.
 Return json: {"items": [{"i": index, "h": "...", "what": "...", "why": "...", "more": "..."}]}"""
 
@@ -474,32 +476,37 @@ def tg(method, **params):
         return {"ok": False}
 
 
-def send(state, text, buttons=None):
+def send(state, text, reply_to=None, item_ids=None):
     if not state.get("chat_id"):
         return None
     params = {"chat_id": state["chat_id"], "text": text, "parse_mode": "HTML",
               "link_preview_options": {"is_disabled": True}}
-    if buttons:
-        params["reply_markup"] = {"inline_keyboard": buttons}
-    return tg("sendMessage", **params)
+    if reply_to:
+        params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    out = tg("sendMessage", **params)
+    mid = ((out or {}).get("result") or {}).get("message_id")
+    if mid and item_ids:
+        # remember which stories a message carried, so a reply to it can ask about them
+        state["msgs"] = (state.get("msgs", []) + [[mid, item_ids]])[-150:]
+    return out
 
 
-HELP = """<b>Founder Terminal</b>
-Urgent news arrives the moment it is found. Everything else comes in briefs.
+HELP = """<b>Calliope</b> only speaks up for news that really matters to Pensieve.
 
-/brief  send a brief now
-/profile your text  tell the filter who you are
-/watch a, b, c  track companies or topics
-/unwatch a  stop tracking
-/watching  show your watchlist
-/briefs 8,12,18  set brief hours
-/notes  show your standing instructions
-/forget  clear standing instructions
-/pause  /resume  stop or restart pushes
-/status  health and usage
+Reply to any item with <i>source</i> for the link, or ask a question about it.
+Mention me with a question, like "anything new on Geopath?"
+Tell me what to see less or more of and I'll remember.
 
-Any other message becomes a standing instruction, like "less crypto, more AI chips".
-Tap 👍 or 👎 on urgent items to train it."""
+/brief  what's waiting now
+/watch a, b  /unwatch a  track names
+/pause  /resume
+/status"""
+
+
+def _strip_mention(text):
+    if BOT_USERNAME:
+        text = re.sub(rf"@{re.escape(BOT_USERNAME)}\b", "", text, flags=re.I)
+    return text.strip()
 
 
 def handle_updates(state):
@@ -507,42 +514,107 @@ def handle_updates(state):
               allowed_updates=["message", "callback_query"])
     if not BOT_TOKEN or not data.get("ok"):
         return
+    owners = state.setdefault("owners", [])
+    if not owners and str(state.get("chat_id") or "").isdigit():
+        owners.append(int(state["chat_id"]))  # a private chat's id is the person's user id
     for u in data.get("result", []):
         state["offset"] = u["update_id"] + 1
-        if "callback_query" in u:
-            handle_vote(state, u["callback_query"])
+        if "callback_query" in u:  # buttons on old messages
+            tg("answerCallbackQuery", callback_query_id=u["callback_query"]["id"])
             continue
         msg = u.get("message") or {}
         chat = msg.get("chat") or {}
-        text = (msg.get("text") or "").strip()
-        if not state.get("chat_id") and chat.get("type") == "private":
+        sender = (msg.get("from") or {}).get("id")
+        raw = (msg.get("text") or "").strip()
+        text = _strip_mention(raw)
+        is_group = chat.get("type") in ("group", "supergroup")
+        cmd = text.split(" ", 1)[0].lower().split("@")[0] if text.startswith("/") else ""
+
+        # group upgraded to supergroup: follow it
+        if msg.get("migrate_to_chat_id") and str(chat.get("id")) == str(state.get("chat_id")):
+            state["chat_id"] = msg["migrate_to_chat_id"]
+            continue
+
+        # first contact links the chat; the person who links it becomes an owner
+        if not state.get("chat_id") and (chat.get("type") == "private" or cmd in ("/start", "/here")):
             state["chat_id"] = chat["id"]
-            send(state, "✅ Linked. This chat is now your terminal.\n\n" + HELP)
+            if sender and sender not in owners:
+                owners.append(sender)
+            send(state, "✅ Calliope is on in this chat.\n\n" + HELP)
             log("linked chat")
             continue
+
+        # an owner can move Calliope into a group (or back) with /here
+        if cmd == "/here":
+            if sender in owners or (not owners and str(chat.get("id")) == str(state.get("chat_id"))):
+                state["chat_id"] = chat["id"]
+                send(state, "✅ Calliope lives here now.\n\n" + HELP)
+                log("moved chat")
+            continue
+
         if str(chat.get("id")) != str(state.get("chat_id")) or not text:
             continue
-        handle_command(state, text)
+        if sender and not owners and chat.get("type") == "private":
+            owners.append(sender)
+
+        reply = msg.get("reply_to_message") or {}
+        to_bot = (reply.get("from") or {}).get("is_bot") and \
+            (not BOT_USERNAME or (reply.get("from") or {}).get("username", "").lower() == BOT_USERNAME.lower())
+        mentioned = bool(BOT_USERNAME) and f"@{BOT_USERNAME.lower()}" in raw.lower()
+        # in a group, only listen when spoken to
+        if is_group and not (cmd or to_bot or mentioned):
+            continue
+        handle_message(state, text, msg.get("message_id"), reply.get("message_id") if to_bot else None)
 
 
-def handle_vote(state, cq):
-    msg = cq.get("message") or {}
-    if str((msg.get("chat") or {}).get("id")) != str(state.get("chat_id")):
+def items_for(state, message_id):
+    ids = next((m[1] for m in state.get("msgs", []) if m[0] == message_id), [])
+    return [s for s in state["sent"] if s["id"] in ids]
+
+
+SOURCE_WORDS = {"source", "sources", "link", "links", "src", "url"}
+QUESTION_RE = re.compile(r"\?\s*$|^(what|who|why|how|when|where|which|is|are|was|did|does|do|any|anything|can|should|tell)\b", re.I)
+
+
+def handle_message(state, text, msg_id, replied_to):
+    if text.startswith("/"):
+        handle_command(state, text, msg_id)
         return
-    parts = (cq.get("data") or "").split(":")
-    if len(parts) != 3 or parts[0] != "v":
+    about = items_for(state, replied_to) if replied_to else []
+    if re.sub(r"[^a-z ]", "", text.lower()).strip() in SOURCE_WORDS:
+        about = about or items_for(state, (state.get("msgs") or [[0, []]])[-1][0])
+        if not about:
+            send(state, "No link for that one.", reply_to=msg_id)
+            return
+        lines = [f"<a href=\"{html.escape(s['url'], quote=True)}\">{esc(s.get('src') or 'link')}</a> · {esc(s['h'])}"
+                 for s in about if s.get("url")]
+        send(state, "\n".join(lines) or "No link for that one.", reply_to=msg_id)
         return
-    _, v, iid = parts
-    hit = next((s for s in state["sent"] if s["id"] == iid), None)
-    if hit:
-        state["feedback"] = (state["feedback"] + [{"v": v, "h": hit["h"]}])[-40:]
-    tg("answerCallbackQuery", callback_query_id=cq["id"], text="Noted")
-    tg("editMessageReplyMarkup", chat_id=state["chat_id"], message_id=msg.get("message_id"),
-       reply_markup={"inline_keyboard": [[{"text": ("👍 noted" if v == "+" else "👎 noted"),
-                                           "callback_data": "noop"}]]})
+    if about or QUESTION_RE.search(text):
+        send(state, esc(answer(state, text, about)), reply_to=msg_id)
+        return
+    note = text[:300] + (f" (said about: {about[0]['h']})" if about else "")
+    state["notes"] = (state["notes"] + [{"t": note, "ts": NOW}])[-20:]
+    send(state, "Noted.", reply_to=msg_id)
 
 
-def handle_command(state, text):
+ANSWER_RULES = """You are Calliope, the news assistant inside a Telegram chat for the founders of Pensieve Technologies. Answer in at most two short sentences, plain words, no dashes. Use only the stories below and widely known background. If the stories do not cover it, say you have not seen anything on that. If the message is feedback about what they want to see, say "Noted." and set note to a short standing instruction.
+Return json: {"answer": "...", "note": "" }"""
+
+
+def answer(state, text, about):
+    stories = about or state["sent"][-40:]
+    ctx = "\n\n".join(f"- {s['h']}\n  {s.get('what', '')} {s.get('why', '')} {s.get('more', '')}".rstrip()
+                      for s in stories)
+    out = llm(state, ANSWER_RULES + "\n\n" + reader_context(state) + "\n\nStories:\n" + (ctx or "(none yet)"), text)
+    if not out:
+        return "I can't think right now. Try again in a few minutes."
+    if out.get("note"):
+        state["notes"] = (state["notes"] + [{"t": clean(out["note"], 300), "ts": NOW}])[-20:]
+    return clean(out.get("answer") or "Noted.", 500)
+
+
+def handle_command(state, text, msg_id=None):
     cmd, _, arg = text.partition(" ")
     cmd = cmd.lower().split("@")[0]
     arg = arg.strip()
@@ -552,16 +624,18 @@ def handle_command(state, text):
         state["force_brief"] = True
     elif cmd == "/pause":
         state["paused"] = True
-        send(state, "⏸ Paused. I keep reading but stay quiet. /resume to restart.")
+        send(state, "Paused. /resume to restart.")
     elif cmd == "/resume":
         state["paused"] = False
-        send(state, "▶️ Back on.")
+        send(state, "Back on.")
+    elif cmd in ("/source", "/sources"):
+        handle_message(state, "source", msg_id, None)
     elif cmd == "/profile":
         if arg:
             state["profile"] = arg[:1500]
-            send(state, "Profile saved. The filter now scores everything against it.")
+            send(state, "Saved.")
         else:
-            send(state, "<b>Profile</b>\n" + esc(state.get("profile") or env("PROFILE", DEFAULT_PROFILE)))
+            send(state, "<b>Profile</b>\n" + esc(DEFAULT_PROFILE + "\n\n" + (state.get("profile") or env("PROFILE") or "(no extra detail)")))
     elif cmd == "/watch":
         new = [w.strip() for w in arg.split(",") if w.strip()]
         state["watch"] = list(dict.fromkeys(state["watch"] + new))[:40]
@@ -576,20 +650,17 @@ def handle_command(state, text):
         hours = sorted({int(h) for h in re.findall(r"\d+", arg) if 0 <= int(h) <= 23})
         if hours:
             state["brief_hours"] = hours
-        send(state, "Briefs at: " + ", ".join(fmt_hour(h) for h in state["brief_hours"]))
+        send(state, "Brief at: " + ", ".join(fmt_hour(h) for h in state["brief_hours"]))
     elif cmd == "/notes":
         notes = "\n".join(f"• {esc(n['t'])}" for n in state["notes"]) or "None yet."
-        send(state, "<b>Standing instructions</b>\n" + notes)
+        send(state, "<b>What I remember</b>\n" + notes)
     elif cmd == "/forget":
         state["notes"] = []
-        send(state, "Cleared your standing instructions.")
+        send(state, "Forgotten.")
     elif cmd == "/status":
         send(state, status_text(state))
-    elif text.startswith("/"):
-        send(state, "Unknown command.\n\n" + HELP)
     else:
-        state["notes"] = (state["notes"] + [{"t": text[:300], "ts": NOW}])[-20:]
-        send(state, "Got it. I'll weigh that from now on.")
+        send(state, HELP)
 
 
 def fmt_hour(h):
@@ -602,43 +673,35 @@ def status_text(state):
     lines = [
         "<b>Status</b>",
         f"Paused: {'yes' if state['paused'] else 'no'}",
-        f"Today: {st['fetched']} new items read, {st['scored']} kept, {st['pushed']} pushed",
-        f"Waiting for next brief: {len(state['queue'])}",
-        f"Waiting to be scored: {len(state['pending'])}",
-        f"AI tokens today: {state['tokens']['used']:,} of {DAILY_TOKEN_BUDGET:,} budget",
-        f"Sources: {len(state.get('health', {})) - len(broken)} healthy"
+        f"Today: {st['fetched']} stories read, {st['scored']} relevant, {st['pushed']} sent",
+        f"Waiting for the brief: {len(state['queue'])}",
+        f"AI use today: {state['tokens']['used']:,} of {DAILY_TOKEN_BUDGET:,} tokens",
+        f"Sources: {len(state.get('health', {})) - len(broken)} working"
         + (f", broken: {esc(', '.join(broken))}" if broken else ""),
-        "Briefs at: " + ", ".join(fmt_hour(h) for h in state["brief_hours"]),
+        "Brief at: " + ", ".join(fmt_hour(h) for h in state["brief_hours"]),
     ]
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- delivery
 
-def render(it, with_more=True, icon=""):
-    out = f"{icon}<b>{esc(it['h'])}</b>\n{esc(it['what'])}"
+def render(it, icon=""):
+    out = f"{icon}<b>{esc(it['h'])}</b>"
     if it.get("why"):
-        out += f"\n↳ <i>{esc(it['why'])}</i>"
-    if with_more and it.get("more"):
-        out += f"\n<blockquote expandable>{esc(it['more'])}</blockquote>"
-    if it.get("url"):
-        out += f"\n<a href=\"{html.escape(it['url'], quote=True)}\">{esc(it['source'])}</a>"
-    else:
-        out += f"\n{esc(it['source'])}"
+        out += f"\n{esc(it['why'])}"
     return out
 
 
 def push_urgent(state, it):
-    icon = "🔴 " if it["score"] >= 10 else "🟠 "
-    buttons = [[{"text": "👍", "callback_data": f"v:+:{it['id']}"},
-                {"text": "👎", "callback_data": f"v:-:{it['id']}"}]]
-    send(state, render(it, icon=icon), buttons)
+    send(state, render(it, icon="🔴 " if it["score"] >= 10 else ""), item_ids=[it["id"]])
     mark_sent(state, it)
     state["urgent_log"].append(NOW)
 
 
 def mark_sent(state, it):
-    state["sent"] = (state["sent"] + [{"id": it["id"], "h": it["h"], "ts": NOW}])[-200:]
+    keep = {k: it.get(k, "") for k in ("id", "h", "what", "why", "more", "url")}
+    keep.update(src=it.get("source", ""), ts=NOW)
+    state["sent"] = (state["sent"] + [keep])[-200:]
     state["stats"]["pushed"] += 1
 
 
@@ -655,28 +718,17 @@ def send_brief(state, local, label=None):
     state["queue"] = [q for q in rest if NOW - q["ts"] < 24 * 3600]
     if not take:
         return False
-    icon = "☀️" if local.hour < 11 else ("🌙" if local.hour >= 20 else "📰")
-    label = label or f"{fmt_hour(local.hour)} brief"
-    header = f"{icon} <b>{label}</b> · {len(take)} item{'s' if len(take) != 1 else ''}"
-    chunks, cur = [], header
+    body = "\n\n".join(render(it) for it in take)
+    send(state, (f"<i>{esc(label)}</i>\n\n" if label else "") + body, item_ids=[it["id"] for it in take])
     for it in take:
-        block = render(it)
-        if len(cur) + len(block) + 2 > 3900:
-            chunks.append(cur)
-            cur = block
-        else:
-            cur += "\n\n" + block
         mark_sent(state, it)
-    chunks.append(cur)
-    for c in chunks:
-        send(state, c)
     return True
 
 
 def maybe_brief(state, local):
     if state.pop("force_brief", False):
-        if not send_brief(state, local, "Brief on demand"):
-            send(state, "Nothing new worth your time since the last brief.")
+        if not send_brief(state, local):
+            send(state, "Nothing new worth your time.")
         return
     if quiet(local):
         return
@@ -756,13 +808,28 @@ def main():
     fresh = dedupe(items, state)
     log(f"fetched {len(items)} items, {len(fresh)} new")
 
+    if state["initialized"] and state.get("scope") != SCOPE:
+        # Focus changed (general tech -> Pensieve). Old votes, notes and queued
+        # tech stories would pull the filter the wrong way, so drop them, and
+        # count what the new sources already show as seen.
+        state.update(scope=SCOPE, profile="", notes=[], feedback=[], queue=[], pending=[],
+                     brief_hours=DEFAULT_BRIEF_HOURS)
+        save_state(state)
+        watch = ", ".join(state.get("watch", [])) or "nothing"
+        send(state, "Calliope now only speaks up for news that really matters to Pensieve. "
+                    "Old tech preferences are cleared. Still watching: "
+                    f"{esc(watch)}.\n\n" + HELP)
+        log("scope changed to " + SCOPE)
+        return
+
     if not state["initialized"]:
         # First run: everything currently out there counts as seen, so you
         # are not flooded with yesterday's news.
         state["initialized"] = True
+        state["scope"] = SCOPE
         save_state(state)
         if state.get("chat_id"):
-            send(state, "✅ Founder Terminal is live. New stories start flowing from now.")
+            send(state, "✅ Calliope is on. You'll only hear from me when it matters.")
         log("initialized")
         return
 
@@ -788,6 +855,7 @@ if __name__ == "__main__":
     else:
         raw = env("TELEGRAM_BOT_TOKEN")
         me = tg("getMe")
+        BOT_USERNAME = BOT_USERNAME or (me.get("result") or {}).get("username", "")
         log(f"telegram token check: pasted len {len(raw)}, cleaned len {len(BOT_TOKEN)}, "
             f"format ok {bool(TOKEN_RE.fullmatch(BOT_TOKEN))}, "
             f"getMe ok {me.get('ok')} {(me.get('result') or {}).get('username', '')}")
