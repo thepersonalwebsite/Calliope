@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Founder Terminal.
+"""Calliope, the Pensieve Technologies awareness terminal.
 
-One run: read Telegram commands, pull every source, drop what was already
+Only news that touches Pensieve gets through. One run: read Telegram commands, pull every source, drop what was already
 seen, let an LLM score what is left, push urgent items now, batch the rest
 into briefs at set hours. GitHub Actions runs this every few minutes.
 """
@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
-from sources import EDGAR_FORMS, HN_MIN_POINTS, NEWS_QUERIES, RSS_FEEDS
+from sources import EDGAR_COMPANIES, EDGAR_FORMS, NEWS_QUERIES, RSS_FEEDS
 
 
 def env(name, default=""):
@@ -61,18 +61,27 @@ DAILY_TOKEN_BUDGET = int(env("DAILY_TOKEN_BUDGET", "180000"))
 MAX_ITEM_AGE_H = int(env("MAX_ITEM_AGE_H", "36"))
 BRIEF_MAX_ITEMS = int(env("BRIEF_MAX_ITEMS", "12"))
 DEFAULT_BRIEF_HOURS = [8, 10, 12, 14, 16, 18, 20, 22]
-UA = "Mozilla/5.0 (FounderTerminal/1.0; +https://github.com/%s)" % env("GITHUB_REPOSITORY", "founder-terminal")
+UA = "Mozilla/5.0 (Calliope/2.0; +https://github.com/%s)" % env("GITHUB_REPOSITORY", "calliope")
 
 DEFAULT_PROFILE = (
-    "A startup founder building a data company. Wants full awareness of the tech "
-    "industry: startups, venture funding, IPOs, M&A, big tech, AI, and policy that "
-    "affects tech and data companies."
+    "Founder of Pensieve Technologies (formerly Sieve), \"the public data company\", "
+    "founded August 2026. Pensieve measures real traffic at billboards with roadside "
+    "sensors, starting in Athens, Georgia, and sells measured counts to billboard "
+    "operators, especially independents. Billboards are the entry point; the goal is "
+    "to own unique physical-world data. Cares about: the out-of-home industry (Lamar, "
+    "Outfront, Clear Channel, independents, OAAA), audience measurement (Geopath, the "
+    "Ipsos rebuild, Motionworks, StreetMetrics, CUENDE, Placer.ai), traffic and "
+    "mobility data vendors (INRIX, Arity, StreetLight, TomTom, HERE, Altitude, "
+    "Replica), plate-reader and location-privacy law (Flock, FTC data broker orders, "
+    "state ALPR laws), physical-world data deals and funding, and Georgia roads and "
+    "permits. Does NOT care about general tech, AI labs, gadgets or markets."
 )
 
 STOP = set("the a an and or of to in on for with by at from as is are was be its it this that "
            "new says said after over into about how why what will can has have just more".split())
 
 NOW = time.time()
+SCOPE = "pensieve-1"  # bump to reset learned preferences when the terminal's focus changes
 
 
 def log(*a):
@@ -82,6 +91,7 @@ def log(*a):
 # ---------------------------------------------------------------- state
 
 def _fernet():
+    # The "founder-terminal:" salt is kept from the old name so saved state still opens.
     key = hashlib.sha256(("founder-terminal:" + BOT_TOKEN).encode()).digest()
     return Fernet(base64.urlsafe_b64encode(key))
 
@@ -236,32 +246,21 @@ def fetch_gnews(query):
     return items
 
 
-def fetch_hn():
-    r = http_get("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50").json()
-    out = []
-    for h in r.get("hits", []):
-        if (h.get("points") or 0) < HN_MIN_POINTS:
-            continue
-        hn_link = f"https://news.ycombinator.com/item?id={h['objectID']}"
-        out.append({"title": clean(h.get("title")), "url": h.get("url") or hn_link,
-                    "source": f"Hacker News ({h.get('points')} pts)",
-                    "summary": clean(h.get("story_text"), 400),
-                    "published": h.get("created_at_i") or NOW})
-    return out
-
-
-def fetch_edgar(form, label):
+def fetch_edgar(cik, company):
+    """Recent filings for one watched public company (Lamar, Outfront, ...)."""
     ua = env("SEC_USER_AGENT", UA)
-    url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type="
-           f"{urllib.parse.quote(form)}&company=&dateb=&owner=include&start=0&count=40&output=atom")
+    url = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK="
+           f"{urllib.parse.quote(cik)}&type=&dateb=&owner=include&count=20&output=atom")
     out = []
     for e in fetch_feed("SEC EDGAR", url, headers={"User-Agent": ua}):
-        t = e["title"]
-        # "S-1 - Acme Data Inc (0001234567) (Filer)"; skip amendments like S-1/A
-        if not t.startswith(form + " - "):
+        # "8-K - Current report"; skip amendments like 8-K/A and forms we do not track
+        form = e["title"].split(" - ", 1)[0].strip()
+        if form not in EDGAR_FORMS:
             continue
-        company = re.sub(r"\s*\(\d+\)\s*\((Filer|Subject)\)\s*$", "", t[len(form) + 3:]).strip()
-        e["title"] = f"{company} {label}"
+        items = re.findall(r"Item \d+\.\d+: ([^<]+?)(?=Item \d|$)", e["summary"])
+        items = [i.strip() for i in items if not i.startswith("Financial Statements and Exhibits")]
+        e["title"] = f"{company} {EDGAR_FORMS[form]}" + (f": {'; '.join(items)[:140]}" if items else "")
+        e["source"] = "SEC EDGAR"
         e["summary"] = e["summary"][:300]
         out.append(e)
     return out
@@ -271,8 +270,7 @@ def fetch_all(state):
     jobs = [(f"rss:{n}", fetch_feed, (n, u)) for n, u in RSS_FEEDS]
     queries = list(NEWS_QUERIES) + [f'"{w}"' for w in all_watch(state)]
     jobs += [(f"gnews:{i}", fetch_gnews, (q,)) for i, q in enumerate(queries)]
-    jobs += [("hn", fetch_hn, ())]
-    jobs += [(f"edgar:{f}", fetch_edgar, (f, l)) for f, l in EDGAR_FORMS.items()]
+    jobs += [(f"edgar:{n}", fetch_edgar, (c, n)) for c, n in EDGAR_COMPANIES]
     items, health = [], state.setdefault("health", {})
     with cf.ThreadPoolExecutor(max_workers=16) as ex:
         futs = {ex.submit(fn, *args): key for key, fn, args in jobs}
@@ -389,7 +387,10 @@ def llm(state, system, user):
 
 
 def reader_context(state):
-    parts = [f"Reader profile: {state.get('profile') or env('PROFILE', DEFAULT_PROFILE)}"]
+    parts = [f"Reader profile: {DEFAULT_PROFILE}"]
+    extra = state.get("profile") or env("PROFILE")
+    if extra:
+        parts.append(f"More from the reader about themselves: {extra}")
     watch = all_watch(state)
     if watch:
         parts.append("Reader's watchlist (anything touching these matters a lot): " + ", ".join(watch))
@@ -404,19 +405,19 @@ def reader_context(state):
     return "\n\n".join(parts)
 
 
-TRIAGE_RULES = """You are the filter for a founder's news terminal. Score each numbered headline 0-10 for how much this reader needs to know it.
-10 = must know within the hour: notable tech IPO filing or pricing, mega funding round, major acquisition, major AI or platform launch, big regulatory action on tech, anything directly hitting the reader's market or watchlist.
-8-9 = important today.
-5-7 = worth one line in a brief.
-0-4 = noise: opinion, reviews, gadget news, deals and sales, how-tos, listicles, minor updates, stock moves without news, tiny or shell-company filings.
+TRIAGE_RULES = """You are the filter for Calliope, the news terminal of Pensieve Technologies. Pensieve measures real traffic at billboards with roadside sensors, starting in Athens, Georgia. Score each numbered headline 0-10 for how much the Pensieve founder needs to know it. Only news that touches Pensieve's business counts.
+10 = must know within the hour: Pensieve itself in the news; a deal, acquisition, funding round or launch by a direct rival in billboard or traffic measurement (Geopath, Ipsos OOH, Motionworks, StreetMetrics, CUENDE, Placer.ai and similar); a major Lamar, Outfront or Clear Channel move on measurement, data or sensors; a new law, ban, ruling or FTC action on plate readers, roadside cameras or location data; anything about the reader's watchlist.
+8-9 = important today: OOH industry deals and earnings, traffic or mobility data vendor deals (INRIX, Arity, StreetLight, TomTom, HERE, Altitude, Replica), physical-world data funding, Georgia DOT or billboard permit changes, Athens GA traffic or billboard news.
+5-7 = worth one line in a brief: smaller OOH industry news, adjacent privacy rulings, alternative data market trends, smart city traffic tech.
+0-4 = noise, give it 0: general tech, AI labs, gadgets, consumer apps, crypto, stock moves without news, opinion, how-tos, ad campaigns or creative that only happen to use billboards, digital signage hardware for stores, anything not tied to the topics above.
 When several headlines are the same story, score only the most informative one and give the others 0.
 Give 0 to stories already sent (listed below).
 Return json: {"keep": [[index, score], ...]} with only items scoring 5 or more."""
 
-WRITE_RULES = """Write news terminal entries. For each item return:
+WRITE_RULES = """Write entries for Calliope, the Pensieve Technologies news terminal. For each item return:
 "h": headline, at most 80 characters, plain and specific, no hype.
 "what": one sentence on what happened, using only facts in the item.
-"why": one sentence on what it means for this reader specifically. Concrete, not generic.
+"why": one sentence on what it means for Pensieve specifically (customers, rivals, data supply, legal risk, fundraising). Concrete, not generic.
 "more": 2 to 4 sentences of extra context: key numbers and details from the item, plus widely known background.
 Never invent numbers, names or facts. Use simple words. Avoid dashes and semicolons.
 Return json: {"items": [{"i": index, "h": "...", "what": "...", "why": "...", "more": "..."}]}"""
@@ -484,11 +485,11 @@ def send(state, text, buttons=None):
     return tg("sendMessage", **params)
 
 
-HELP = """<b>Founder Terminal</b>
-Urgent news arrives the moment it is found. Everything else comes in briefs.
+HELP = """<b>Calliope · Pensieve</b>
+Only news that touches Pensieve. Urgent news arrives the moment it is found. Everything else comes in briefs.
 
 /brief  send a brief now
-/profile your text  tell the filter who you are
+/profile your text  add detail about you and Pensieve
 /watch a, b, c  track companies or topics
 /unwatch a  stop tracking
 /watching  show your watchlist
@@ -498,7 +499,7 @@ Urgent news arrives the moment it is found. Everything else comes in briefs.
 /pause  /resume  stop or restart pushes
 /status  health and usage
 
-Any other message becomes a standing instruction, like "less crypto, more AI chips".
+Any other message becomes a standing instruction, like "less digital signage, more ALPR law".
 Tap 👍 or 👎 on urgent items to train it."""
 
 
@@ -561,7 +562,7 @@ def handle_command(state, text):
             state["profile"] = arg[:1500]
             send(state, "Profile saved. The filter now scores everything against it.")
         else:
-            send(state, "<b>Profile</b>\n" + esc(state.get("profile") or env("PROFILE", DEFAULT_PROFILE)))
+            send(state, "<b>Profile</b>\n" + esc(DEFAULT_PROFILE + "\n\n" + (state.get("profile") or env("PROFILE") or "(no extra detail)")))
     elif cmd == "/watch":
         new = [w.strip() for w in arg.split(",") if w.strip()]
         state["watch"] = list(dict.fromkeys(state["watch"] + new))[:40]
@@ -756,13 +757,28 @@ def main():
     fresh = dedupe(items, state)
     log(f"fetched {len(items)} items, {len(fresh)} new")
 
+    if state["initialized"] and state.get("scope") != SCOPE:
+        # Focus changed (general tech -> Pensieve). Old votes, notes and queued
+        # tech stories would pull the filter the wrong way, so drop them, and
+        # count what the new sources already show as seen.
+        state.update(scope=SCOPE, profile="", notes=[], feedback=[], queue=[], pending=[])
+        save_state(state)
+        watch = ", ".join(state.get("watch", [])) or "nothing"
+        send(state, "🔄 Calliope now tracks only news that touches Pensieve: out-of-home and "
+                    "billboard measurement, traffic data vendors, plate-reader and location "
+                    "privacy law, physical-world data and Georgia roads. Old tech votes and "
+                    f"notes were cleared. Still watching: {esc(watch)}. Use /unwatch to drop any.")
+        log("scope changed to " + SCOPE)
+        return
+
     if not state["initialized"]:
         # First run: everything currently out there counts as seen, so you
         # are not flooded with yesterday's news.
         state["initialized"] = True
+        state["scope"] = SCOPE
         save_state(state)
         if state.get("chat_id"):
-            send(state, "✅ Founder Terminal is live. New stories start flowing from now.")
+            send(state, "✅ Calliope is live for Pensieve. New stories start flowing from now.")
         log("initialized")
         return
 

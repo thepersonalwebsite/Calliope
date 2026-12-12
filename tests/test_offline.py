@@ -23,7 +23,7 @@ def rss(items):
 def atom(entries):
     ts = dt.datetime.fromtimestamp(CLOCK["now"] - 300, dt.timezone.utc).isoformat().replace("+00:00", "Z")
     body = "".join(f"<entry><title>{t}</title><link rel='alternate' type='text/html' href='{u}'/>"
-                   f"<summary type='html'>filed</summary><updated>{ts}</updated></entry>" for t, u in entries)
+                   f"<summary type='html'>&lt;b&gt;Filed:&lt;/b&gt; today&lt;br&gt;Item 2.01: Completion of Acquisition&lt;br&gt;Item 9.01: Financial Statements and Exhibits</summary><updated>{ts}</updated></entry>" for t, u in entries)
     return f"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'><title>x</title>{body}</feed>".encode()
 
 
@@ -40,16 +40,13 @@ class Resp:
 
 
 def fake_get(url, headers=None, timeout=None):
-    if "theverge" in url:
+    if "sixteen-nine" in url:
         return Resp(status=503)  # one broken source
-    if "techcrunch.com" in url:
+    if "billboardinsider.com" in url:
         return Resp(rss(STORIES["rss"]))
     if "news.google.com" in url:
         return Resp(rss([(t + " - Reuters", u, "") for t, u, _ in STORIES["gnews"]]) if "Example" in url else rss([]))
-    if "hn.algolia" in url:
-        return Resp(js={"hits": [{"title": "Show HN: tiny thing", "url": "https://x.dev", "points": 40,
-                                  "objectID": "1", "created_at_i": CLOCK["now"]}]})
-    if "sec.gov" in url and "S-1" in url:
+    if "sec.gov" in url and "CIK=1090425" in url:
         return Resp(atom(STORIES["edgar"]))
     return Resp(rss([]))
 
@@ -62,7 +59,7 @@ def fake_post(url, json=None, headers=None, timeout=None):
             keep = []
             for line in user.splitlines():
                 i, _, rest = line.partition(". ")
-                score = 10 if "Acme" in rest else 9 if "Example" in rest else 6 if "raises" in rest else 2
+                score = 10 if "Acme" in rest else 9 if "Example" in rest else 8 if "Lamar" in rest else 6 if "raises" in rest else 2
                 if score >= 5:
                     keep.append([int(i), score])
             out = {"keep": keep}
@@ -114,11 +111,12 @@ print("run1 ok: linked + initialized, sent", len(SENT))
 
 # Run 2: new stories arrive, one duplicate headline from another source
 STORIES["rss"] = [("Old story already out", "https://tc.com/old", "old"),
-                  ("Acme Data files to go public", "https://tc.com/acme", "Acme filed an S-1 showing $400M revenue"),
-                  ("Fintech startup raises $50M Series B", "https://tc.com/fin", "raised"),
-                  ("Best headphones of 2026", "https://tc.com/hp", "review")]
-STORIES["edgar"] = [("S-1 - Bolt Robotics Inc (0001234567) (Filer)", "https://sec.gov/bolt"),
-                     ("S-1/A - Old Co (0000000001) (Filer)", "https://sec.gov/old")]
+                  ("Acme Traffic Data buys billboard measurement firm", "https://bi.com/acme", "Acme bought a rival"),
+                  ("Roadside sensor startup raises $5M seed", "https://bi.com/fin", "raised"),
+                  ("Best headphones of 2026", "https://bi.com/hp", "review")]
+STORIES["edgar"] = [("8-K - Current report", "https://sec.gov/lamar8k"),
+                     ("8-K/A - Current report", "https://sec.gov/lamar8ka"),
+                     ("SC 13G - Beneficial ownership", "https://sec.gov/13g")]
 STORIES["gnews"] = [("Example Media buys digital billboard network", "https://reuters.com/example", "")]
 user_msg("less consumer gadgets, more data infrastructure")
 s = run(5)
@@ -137,9 +135,11 @@ assert any("🔴" in p["text"] and "Acme" in p["text"] for p in pushes)
 assert any("Example" in p["text"] for p in pushes)
 assert "&amp; more" in txt and "<to you>" not in txt  # escaped
 assert not any("headphones" in p["text"] for p in pushes)
-assert any("Fintech" in q["h"] for q in s["queue"]), s["queue"]
+assert any("Roadside" in q["h"] for q in s["queue"]), s["queue"]
+assert any("Lamar files an 8-K: Completion of Acquisition" in p["text"] for p in pushes), txt
+assert "8-K/A" not in txt and "13G" not in txt
 assert all(p.get("reply_markup") for p in pushes)
-assert s["health"]["rss:The Verge"]["fails"] == 3
+assert s["health"]["rss:Sixteen:Nine"]["fails"] == 3
 print("run3 ok: urgent pushed, brief item queued. LLM calls:", LLM_CALLS)
 
 # Run 4: 10 AM slot -> brief with fintech item. Also a thumbs up on Acme.
@@ -151,7 +151,7 @@ CLOCK["now"] = dt.datetime(2026, 10, 19, 10, 2, tzinfo=T.TZ).timestamp()
 s = run()
 brief = [p["text"] for m, p in SENT if m == "sendMessage"]
 print("\n".join(brief))
-assert any("10 AM brief" in b and "Fintech" in b for b in brief), brief
+assert any("10 AM brief" in b and "Roadside" in b for b in brief), brief
 assert s["feedback"][0]["v"] == "+" and "Acme" in s["feedback"][0]["h"]
 assert not s["queue"]
 print("run4 ok: brief sent, feedback stored")
@@ -168,4 +168,22 @@ assert any("AI tokens today" in o for o in out)
 # State file is encrypted
 raw = open(f"{tmp}/state.enc", "rb").read()
 assert b"Acme" not in raw and b"Placeholder" not in raw
+
+# Scope migration: a state saved by the old tech terminal gets its tech
+# preferences cleared once, keeps its watchlist, and says so.
+old = T.load_state()
+old.pop("scope", None)
+old["profile"] = "tech founder"
+old["notes"] = [{"t": "more AI chips", "ts": 0}]
+old["queue"] = [{"h": "old tech story", "ts": CLOCK["now"], "score": 6}]
+T.save_state(old)
+s = run(5)
+out = [p["text"] for m, p in SENT if m == "sendMessage"]
+assert s["scope"] == T.SCOPE and not s["notes"] and not s["queue"] and s["profile"] == ""
+assert "Placeholder Inc" in s["watch"]
+assert any("only news that touches Pensieve" in o for o in out), out
+s = run(5)  # next run is normal again
+assert not any("only news that touches Pensieve" in p["text"] for m, p in SENT if m == "sendMessage")
+print("run6 ok: scope migration")
+
 print("\nALL TESTS PASSED")

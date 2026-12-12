@@ -1,15 +1,28 @@
-# Founder Terminal
+# Calliope · Pensieve
 
-One Telegram chat that tells you what is happening in tech. Headline, what happened, what it means for you. Urgent news arrives the moment it is found. Everything else lands in short briefs every two hours from 8 AM to 10 PM. Costs nothing to run.
+The awareness terminal for Pensieve Technologies. One Telegram chat with only the news that touches Pensieve: headline, what happened, what it means for Pensieve. Urgent news arrives the moment it is found. Everything else lands in short briefs every two hours from 8 AM to 10 PM. Costs nothing to run.
+
+## What it watches
+
+- Out-of-home advertising: Lamar, Outfront, Clear Channel, independents, OAAA, digital billboard rules
+- Audience measurement: Geopath, the Ipsos rebuild, Motionworks, StreetMetrics, CUENDE, Placer.ai
+- Traffic and mobility data vendors: INRIX, Arity, StreetLight, TomTom, HERE, Altitude, Replica, Miovision, Iteris, Rekor
+- Plate readers and location privacy: ALPR laws and lawsuits, Flock, FTC data broker orders, precise-location sale bans
+- Physical-world and alternative data deals and funding
+- Georgia: Athens traffic and billboards, GDOT counts and permits
+- SEC filings (8-K, 10-Q, 10-K) from Lamar, Outfront and Clear Channel Outdoor
+- Anything on your private watchlist (investors, contacts, prospects)
+
+General tech, AI labs, gadgets and markets are filtered out.
 
 ## How it works
 
 Every 5 minutes GitHub runs `terminal.py`:
 
 1. Reads your Telegram commands and 👍/👎 votes.
-2. Pulls about 30 sources: Techmeme, TechCrunch, The Information, Bloomberg, WSJ, CNBC, The Verge, Ars, Wired, VentureBeat, Crunchbase News, Axios, Stratechery, Hacker News front page, SEC IPO filings (S-1, F-1, 424B4), and Google News searches for funding, IPOs, M&A, AI labs, antitrust and your watchlist.
+2. Pulls OOH and traffic trade press (Billboard Insider, Sixteen:Nine, DailyDOOH, Traffic Technology Today, Biometric Update), about 20 Google News searches on the topics above, SEC filings for the big three operators, and a search for each watchlist name. Edit `sources.py` to change them.
 3. Drops anything already seen, and the same story told by a second outlet.
-4. A free AI model (Groq) scores each headline 0 to 10 against your profile, watchlist, standing instructions and past votes.
+4. A free AI model (Groq) scores each headline 0 to 10 for how much it matters to Pensieve, using your watchlist, standing instructions and past votes.
 5. Scores 8+ push instantly (🔴 = 10, 🟠 = 8 to 9). Scores 5 to 7 wait for the next brief. Below 5 is dropped.
 
 Tap "more" (the collapsed quote) on any item for extra context without opening the article.
@@ -22,7 +35,7 @@ Tap "more" (the collapsed quote) on any item for extra context without opening t
    - `TELEGRAM_BOT_TOKEN` = the BotFather token
    - `GROQ_API_KEY` = the Groq key
 4. **Start.** Actions tab → enable workflows if asked → "terminal" → Run workflow. Your bot replies within a minute. After that it runs on its own.
-5. **Tell it who you are.** In the bot: `/profile ...` and `/watch company, company, topic`.
+5. **Private names.** The repo is public, so investors, contacts and prospects go in the `WATCHLIST` secret (comma separated) or in the bot with `/watch name, name`. `/profile ...` adds extra detail about Pensieve on top of the built-in profile.
 
 Optional secrets: `GEMINI_API_KEY` (backup AI if Groq is down), `SEC_USER_AGENT` (your name and email, which SEC asks for), `TELEGRAM_CHAT_ID`.
 
@@ -31,13 +44,13 @@ Optional secrets: `GEMINI_API_KEY` (backup AI if Groq is down), `SEC_USER_AGENT`
 | | |
 |---|---|
 | `/brief` | brief now |
-| `/profile text` | who you are and what you care about |
+| `/profile text` | extra detail about you and Pensieve |
 | `/watch a, b` | track companies or topics |
 | `/unwatch a` | stop tracking |
 | `/briefs 8,12,18` | brief hours |
 | `/pause` `/resume` | quiet mode |
 | `/status` | health, broken sources, AI usage |
-| any text | standing instruction, like "less crypto" |
+| any text | standing instruction, like "less digital signage, more ALPR law" |
 
 Quiet hours are 12:30 AM to 6 AM. Nothing is sent, not even a 10. It all waits for the morning brief. Change with the QUIET_START and QUIET_END variables, like 00:30 and 06:00.
 
