@@ -4,8 +4,8 @@ A quiet Telegram assistant for the Pensieve Technologies team. It reads the news
 
 ## How it behaves
 
-- **Big news now.** Only stories scored 9 or 10 out of 10 are sent right away, at most two an hour. 🔴 marks a 10.
-- **One short brief a day** at 9 AM with up to 5 other relevant stories. If there is nothing, there is no message.
+- **The best story every two hours.** At 8 AM, 10 AM, noon, 2, 4, 6, 8 and 10 PM it sends the single most relevant story from the last two hours. If nothing relevant came in, it sends nothing.
+- **A 10 out of 10 comes right away.** Only truly urgent news skips the wait.
 - **Silent 12:30 AM to 6 AM.**
 - **Ask for more.** Reply to an item with `source` for the link, or reply with a question about it. Mention `@RealCalliopeBot` with a question, like "anything new on Geopath?"
 - **Teach it.** Reply "less of this" or mention it with "more ALPR law, less digital signage" and it remembers.
@@ -37,7 +37,7 @@ Sources live in `sources.py`.
 | `/status` | health and usage |
 | `/here` | move Calliope to this chat (owner only) |
 
-Tune with variables: `URGENT_SCORE` (9), `BRIEF_SCORE` (7), `BRIEF_MAX_ITEMS` (5), `MAX_URGENT_PER_HOUR` (2), `QUIET_START` / `QUIET_END` (00:30 / 06:00).
+Tune with variables: `URGENT_SCORE` (10), `BRIEF_SCORE` (7), `BRIEF_MAX_ITEMS` (1), `BRIEF_CARRY_OVER` (0), `MAX_URGENT_PER_HOUR` (2), `QUIET_START` / `QUIET_END` (00:30 / 06:00).
 
 ## Privacy
 

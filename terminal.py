@@ -44,7 +44,7 @@ def _clean_token(t):
 
 BOT_TOKEN = _clean_token(env("TELEGRAM_BOT_TOKEN"))
 BOT_USERNAME = env("BOT_USERNAME")  # filled from getMe at startup
-URGENT_SCORE = int(env("URGENT_SCORE", "9"))
+URGENT_SCORE = int(env("URGENT_SCORE", "10"))  # only a 10 skips the two-hour wait
 BRIEF_SCORE = int(env("BRIEF_SCORE", "7"))
 def _minutes(v):
     """'00:30' or '6' -> minutes after midnight, local time."""
@@ -60,8 +60,10 @@ TRIAGE_BATCH = int(env("TRIAGE_BATCH", "25"))
 TRIAGE_MAX_WAIT_MIN = int(env("TRIAGE_MAX_WAIT_MIN", "15"))
 DAILY_TOKEN_BUDGET = int(env("DAILY_TOKEN_BUDGET", "180000"))
 MAX_ITEM_AGE_H = int(env("MAX_ITEM_AGE_H", "36"))
-BRIEF_MAX_ITEMS = int(env("BRIEF_MAX_ITEMS", "5"))
-DEFAULT_BRIEF_HOURS = [9]  # one short brief a day, skipped when empty
+BRIEF_MAX_ITEMS = int(env("BRIEF_MAX_ITEMS", "1"))
+BRIEF_CARRY_OVER = env("BRIEF_CARRY_OVER", "0") == "1"  # keep runners-up for the next slot?
+DEFAULT_BRIEF_HOURS = [8, 10, 12, 14, 16, 18, 20, 22]  # best story of each two hours, skipped when empty
+CADENCE = "best-of-2h"  # bump to push new DEFAULT_BRIEF_HOURS onto saved state
 UA = "Mozilla/5.0 (Calliope/2.0; +https://github.com/%s)" % env("GITHUB_REPOSITORY", "calliope")
 
 DEFAULT_PROFILE = (
@@ -497,7 +499,7 @@ Reply to any item with <i>source</i> for the link, or ask a question about it.
 Mention me with a question, like "anything new on Geopath?"
 Tell me what to see less or more of and I'll remember.
 
-/brief  what's waiting now
+/brief  best story waiting now
 /watch a, b  /unwatch a  track names
 /pause  /resume
 /status"""
@@ -715,7 +717,7 @@ def quiet(local):
 def send_brief(state, local, label=None):
     queue = sorted(state["queue"], key=lambda x: (-x["score"], -x["ts"]))
     take, rest = queue[:BRIEF_MAX_ITEMS], queue[BRIEF_MAX_ITEMS:]
-    state["queue"] = [q for q in rest if NOW - q["ts"] < 24 * 3600]
+    state["queue"] = [q for q in rest if NOW - q["ts"] < 24 * 3600] if BRIEF_CARRY_OVER else []
     if not take:
         return False
     body = "\n\n".join(render(it) for it in take)
@@ -801,6 +803,10 @@ def main():
         state["tokens"] = {"date": today, "used": 0}
     if state["stats"]["date"] != today:
         state["stats"] = {"date": today, "fetched": 0, "scored": 0, "pushed": 0}
+
+    if state.get("cadence") != CADENCE:
+        state["cadence"] = CADENCE
+        state["brief_hours"] = DEFAULT_BRIEF_HOURS
 
     handle_updates(state)
 

@@ -147,23 +147,24 @@ assert not s["notes"]
 assert len(s["pending"]) > 0
 print("run2 ok: moved to group, stranger and chatter ignored")
 
-# Run 3: 16 minutes later, triage fires. Acme (10) and Example (9) push now; Lamar 8-K (8) and
-# the seed round (7) wait for the brief; headphones are dropped.
+# Run 3: 16 minutes later, triage fires. Only Acme (10) pushes now; Example (9), the Lamar 8-K (8)
+# and the seed round (7) wait for the next two-hour slot; headphones are dropped.
 s = run(16)
 pushes = texts()
 txt = "\n---\n".join(pushes)
 print(txt)
 assert any(t.startswith("🔴") and "Acme" in t for t in pushes)
-assert any("Example" in t for t in pushes)
+assert not any("Example" in t for t in pushes)
 assert "&amp; more" in txt and "<to you>" not in txt  # escaped
 assert "What:" not in txt and "Extra context" not in txt and "href" not in txt  # brief: no body, no links
 assert not any("headphones" in t for t in pushes)
-assert {q["h"] for q in s["queue"]} == {"Lamar files an 8-K: Completion of Acquisition",
+assert {q["h"] for q in s["queue"]} == {"Example Media buys digital billboard network",
+                                         "Lamar files an 8-K: Completion of Acquisition",
                                          "Roadside sensor startup raises $5M seed"}, s["queue"]
 assert not any(p.get("reply_markup") for m, p, _ in SENT)
 assert s["health"]["rss:Sixteen:Nine"]["fails"] == 3
 acme_msg = next(mid for m, p, mid in SENT if "Acme" in p.get("text", ""))
-print("run3 ok: only the top two pushed, short, no links")
+print("run3 ok: only the 10 pushed, short, no links")
 
 # Run 4: 9 AM next day -> the one daily brief. Caleb asks for the source on Acme and a question.
 user_msg("source", chat=GROUP, who=CALEB, kind="group", reply_to=acme_msg)
@@ -175,13 +176,14 @@ out = texts()
 print("\n---\n".join(out))
 assert any('href="https://bi.com/acme"' in t for t in out), out
 assert any("Answer to: anything on Geopath?" in t for t in out), out
-brief = [t for t in out if "Lamar" in t]
-assert brief and "Roadside" in brief[0] and "href" not in brief[0]
+brief = [t for t in out if "Example" in t]
+assert brief and "Lamar" not in brief[0] and "Roadside" not in brief[0] and "href" not in brief[0]
+assert not any("Lamar" in t for t in out)  # runners-up are dropped, only the best of the window
 assert not s["queue"] and not s["notes"]
 print("run4 ok: source on request, question answered, daily brief sent")
 
 # Run 5: a reply to the brief with feedback becomes a standing instruction; /sources gives brief links
-brief_mid = next(mid for m, p, mid in SENT if "Lamar" in p.get("text", ""))
+brief_mid = next(mid for m, p, mid in SENT if "Example" in p.get("text", ""))
 user_msg("less SEC filings please", chat=GROUP, who=JOSH, kind="group", reply_to=brief_mid)
 user_msg("/watch Placeholder Inc, Demo Labs", chat=GROUP, who=JOSH, kind="group")
 user_msg("/status", chat=GROUP, who=JOSH, kind="group")
@@ -213,7 +215,7 @@ s = run(5)
 assert s["chat_id"] == GROUP and s["owners"] == [42], (s["chat_id"], s["owners"])
 out = texts()
 assert s["scope"] == T.SCOPE and not s["notes"] and not s["queue"] and s["profile"] == ""
-assert s["brief_hours"] == [9] and "Placeholder Inc" in s["watch"]
+assert s["brief_hours"] == T.DEFAULT_BRIEF_HOURS and "Placeholder Inc" in s["watch"]
 assert any("only speaks up" in o for o in out), out
 s = run(5)
 assert not any("only speaks up" in t for t in texts())
