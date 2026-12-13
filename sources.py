@@ -14,7 +14,6 @@ RSS_FEEDS = [
     ("Billboard Insider", "https://billboardinsider.com/feed/"),
     ("Sixteen:Nine", "https://www.sixteen-nine.net/feed/"),
     ("DailyDOOH", "https://www.dailydooh.com/feed/"),
-    ("Traffic Technology Today", "https://www.traffictechnologytoday.com/feed"),
     ("Biometric Update", "https://www.biometricupdate.com/feed"),
 ]
 
